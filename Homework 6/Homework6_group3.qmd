@@ -1,0 +1,605 @@
+---
+title: "Homework 6"
+format:
+  html:
+    code-fold: true
+    toc: true
+    embed-resources: true
+    html-math-method: katex
+engine: knitr
+execute:
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| results: hide
+library(spBayes)
+library(rjags)
+library(coda)
+library(ggplot2)
+
+# Load wolfcamp data directly without loading geoR.dll
+lazyLoad(file.path(find.package("geoR"), "data", "Rdata"))
+
+coords <- as.matrix(wolfcamp$coords)   # km
+z      <- as.numeric(wolfcamp$data)    # piezometric head, m
+n      <- length(z)
+
+# Centre the coordinates and express them in units of 100 km;
+# standardise the response (dimensionless) so that all parameters are O(1).
+x0     <- mean(coords[, 1]); y0 <- mean(coords[, 2])
+z_mean <- mean(z);           z_sd <- sd(z)
+
+df <- data.frame(
+  x     = coords[, 1],
+  y     = coords[, 2],
+  x_s   = (coords[, 1] - x0) / 100,
+  y_s   = (coords[, 2] - y0) / 100,
+  z     = z,
+  z_std = (z - z_mean) / z_sd
+)
+df_std   <- df[, c("x_s", "y_s", "z_std")]
+coords_s <- as.matrix(df_std[, c("x_s", "y_s")])
+D_mat_s  <- as.matrix(dist(coords_s))              # distances in 100 km
+X_mat_s  <- model.matrix(~ x_s + y_s, data = df_std)
+p        <- ncol(X_mat_s)
+
+# 20x20 prediction grid (same domain as Homework 1)
+ngrid <- 20
+gx <- seq(min(df$x), max(df$x), length.out = ngrid)
+gy <- seq(min(df$y), max(df$y), length.out = ngrid)
+grid_df <- expand.grid(x = gx, y = gy)
+grid_df$x_s <- (grid_df$x - x0) / 100
+grid_df$y_s <- (grid_df$y - y0) / 100
+X_grid <- model.matrix(~ x_s + y_s, data = grid_df)
+
+crossdist <- function(A, B) {
+  sqrt(outer(A[, 1], B[, 1], "-")^2 + outer(A[, 2], B[, 2], "-")^2)
+}
+D_grid <- crossdist(coords_s, as.matrix(grid_df[, c("x_s", "y_s")]))  # n x 400
+
+fmt <- function(x, d = 3) formatC(x, digits = d, format = "f", big.mark = " ")
+set.seed(2026)
+```
+
+We compare two Bayesian implementations of **the same** Gaussian geostatistical model for the **Wolfcamp** aquifer data (85 piezometric head measurements, in metres; coordinates in kilometres):
+
+-   **`spBayes::spLM`**: a specialised sampler for Gaussian spatial models. The spatial random effects and the regression coefficients are integrated out; the covariance parameters $(\sigma^2, \tau^2, \phi)$ are updated by adaptive Metropolis-within-Gibbs (Roberts and Rosenthal, 2009) on transformed scales, and $\beta$ is recovered afterwards by composition sampling (`spRecover`).
+-   **`rjags`** (JAGS): a general-purpose BUGS-language sampler. We write the same marginal likelihood explicitly; JAGS chooses its samplers automatically (slice sampling for the covariance parameters).
+
+Because the model, the priors and the parametrisation are identical, both samplers target the same posterior distribution. Any difference in the results should therefore come only from Monte Carlo error or from a lack of convergence. To keep the predictive comparison focused on estimation, the posterior predictive distributions are computed from the posterior draws of each sampler with **one common kriging function**.
+
+The workflow is:
+
+1.  fit the model with both samplers (3 chains each), check convergence, and compare posterior summaries and sampling efficiency;
+2.  predict on a $20 \times 20$ grid and build pointwise 95 % posterior predictive intervals;
+3.  compare both samplers out of sample with 5-fold cross-validation (same folds), using RMSE, CRPS and the 95 % interval score.
+
+## Part I: Common model and priors
+
+### 1.1 Model
+
+On the standardised scale (response standardised, coordinates centred and expressed in units of 100 km),
+
+$$
+Z(s) = \beta_0 + \beta_1 x(s) + \beta_2 y(s) + W(s) + \varepsilon(s),
+$$
+
+where $W$ is a zero-mean Gaussian process with exponential covariance
+
+$$
+\operatorname{Cov}\{W(s), W(s')\} = \sigma^2 \exp(-\phi\, h), \qquad h = \lVert s - s' \rVert \ (\text{100 km}),
+$$
+
+and $\varepsilon(s) \sim N(0, \tau^2)$ is the nugget. Here $\phi$ is the **decay** parameter, in $(100\ \text{km})^{-1}$; the corresponding correlation scale is $\rho = 1/\phi$ and the practical range (correlation 0.05) is $3/\phi$. We use this notation throughout.
+
+Integrating out $W$, both implementations use the marginal likelihood
+
+$$
+\mathbf Z \mid \beta, \sigma^2, \tau^2, \phi \sim N_n\!\left(X\beta,\; \sigma^2 R(\phi) + \tau^2 I_n\right), \qquad R(\phi)_{ij} = e^{-\phi h_{ij}}.
+$$
+
+### 1.2 Priors
+
+```{r}
+#| label: priors
+V_beta  <- 100                 # prior variance of each beta_k (standardised scale)
+hyp_s2  <- c(2, 0.2)           # sigma2 ~ IG(shape, scale)
+hyp_t2  <- c(2, 0.05)          # tau2   ~ IG(shape, scale)
+d_max   <- max(D_mat_s)        # maximum inter-station distance (100 km)
+# Uniform prior on phi such that the practical range 3/phi lies
+# between 5 % and 200 % of the maximum inter-station distance
+phi_lim <- c(3 / (2 * d_max), 3 / (0.05 * d_max))
+
+prior_tab <- data.frame(
+  Parameter = c("beta_k", "sigma2", "tau2", "phi"),
+  `Standardised scale` = c(
+    sprintf("N(0, %g)", V_beta),
+    sprintf("IG(%g, %g)", hyp_s2[1], hyp_s2[2]),
+    sprintf("IG(%g, %g)", hyp_t2[1], hyp_t2[2]),
+    sprintf("U(%.3f, %.3f) (100 km)^-1", phi_lim[1], phi_lim[2])),
+  `Original scale` = c(
+    sprintf("intercept: N(%.1f, %.0f) m; slopes: N(0, %.0f) m per 100 km",
+            z_mean, V_beta * z_sd^2, V_beta * z_sd^2),
+    sprintf("IG(%g, %.0f) m^2", hyp_s2[1], hyp_s2[2] * z_sd^2),
+    sprintf("IG(%g, %.0f) m^2", hyp_t2[1], hyp_t2[2] * z_sd^2),
+    sprintf("practical range 3/phi in (%.0f, %.0f) km",
+            300 / phi_lim[2], 300 / phi_lim[1])),
+  check.names = FALSE
+)
+knitr::kable(prior_tab, caption = "Priors used by both implementations.")
+```
+
+The priors are specified on the standardised scale, which is the scale actually used in the code. Their equivalents on the original scale follow from the transformations $Z_{\text{orig}} = \bar z + s_z Z$ (with $s_z =$ `r fmt(z_sd, 1)` m) and $h_{\text{km}} = 100\,h$: if $\sigma^2 \sim IG(a, b)$ on the standardised scale, then $s_z^2\sigma^2 \sim IG(a, s_z^2 b)$ in m$^2$, and likewise for $\tau^2$; the intercept is shifted by $\bar z$ and every coefficient is multiplied by $s_z$.
+
+The parametrisations differ between the two programs and are translated explicitly:
+
+-   in `spLM`, `beta.Norm` takes a mean vector and a **covariance** matrix, and `sigma.sq.IG`, `tau.sq.IG` take (shape, scale);
+-   in JAGS, `dnorm` takes a **precision**, and $\sigma^2 \sim IG(a,b)$ is written as $1/\sigma^2 \sim \text{Gamma}(a, \text{rate} = b)$.
+
+### 1.3 Samplers
+
+```{r}
+#| label: samplers
+# Common chain settings: 3 chains, 1 000 retained draws per chain for both samplers
+N_CHAINS <- 3
+SP_NBATCH <- 1000; SP_BL <- 50                 # spLM: 50 000 iterations per chain
+SP_BURN   <- 25000; SP_THIN <- 25              # -> (50 000 - 25 000) / 25 = 1 000 retained draws
+JG_ADAPT  <- 1000; JG_BURN <- 4000             # JAGS: adaptation + burn-in
+JG_ITER   <- 5000; JG_THIN <- 5                # -> 1 000 retained draws
+
+# Over-dispersed starting values, shared by both samplers
+starts <- list(
+  list(phi = 2 * phi_lim[1],   sigma2 = 0.1, tau2 = 0.01),
+  list(phi = mean(phi_lim),    sigma2 = 0.3, tau2 = 0.05),
+  list(phi = phi_lim[2] / 2,   sigma2 = 1.0, tau2 = 0.20)
+)
+par_names <- c("beta0", "beta1", "beta2", "sigma2", "tau2", "phi")
+
+# ---- spBayes::spLM -------------------------------------------------------
+run_splm <- function(dat, crd, seed0 = 100) {
+  t0 <- proc.time()[["elapsed"]]
+  chains <- lapply(seq_len(N_CHAINS), function(c) {
+    set.seed(seed0 + c)
+    s <- starts[[c]]
+    fit <- spLM(z_std ~ x_s + y_s, data = dat, coords = crd,
+                cov.model = "exponential",
+                priors = list("beta.Norm"   = list(rep(0, p), diag(V_beta, p)),
+                              "phi.Unif"    = phi_lim,
+                              "sigma.sq.IG" = hyp_s2,
+                              "tau.sq.IG"   = hyp_t2),
+                starting = list(phi = s$phi, sigma.sq = s$sigma2, tau.sq = s$tau2),
+                tuning   = list(phi = 0.5, sigma.sq = 0.05, tau.sq = 0.05),
+                amcmc    = list(n.batch = SP_NBATCH, batch.length = SP_BL,
+                                accept.rate = 0.43),
+                verbose = FALSE)
+    rec <- spRecover(fit, start = SP_BURN + 1, thin = SP_THIN,
+                     get.w = FALSE, verbose = FALSE)
+    be <- as.matrix(rec$p.beta.recover.samples)
+    th <- as.matrix(rec$p.theta.recover.samples)
+    out <- cbind(be[, 1], be[, 2], be[, 3],
+                 th[, "sigma.sq"], th[, "tau.sq"], th[, "phi"])
+    colnames(out) <- par_names
+    mcmc(out)
+  })
+  list(draws = mcmc.list(chains), time = proc.time()[["elapsed"]] - t0)
+}
+
+# ---- rjags ---------------------------------------------------------------
+jags_code <- "
+model {
+  for (i in 1:n) {
+    for (j in 1:n) {
+      Sigma[i, j] <- sigma2 * exp(-phi * D[i, j]) + tau2 * equals(i, j)
+    }
+  }
+  Omega[1:n, 1:n] <- inverse(Sigma[1:n, 1:n])
+  mu[1:n] <- X[1:n, 1:p] %*% beta[1:p]
+  z[1:n] ~ dmnorm(mu[1:n], Omega[1:n, 1:n])
+
+  for (k in 1:p) { beta[k] ~ dnorm(0, 1 / V) }     # precision = 1 / variance
+  prec_s2 ~ dgamma(a_s, b_s)                         # sigma2 ~ IG(a_s, b_s)
+  sigma2 <- 1 / prec_s2
+  prec_t2 ~ dgamma(a_t, b_t)                         # tau2 ~ IG(a_t, b_t)
+  tau2 <- 1 / prec_t2
+  phi ~ dunif(phi_min, phi_max)
+}"
+
+run_jags <- function(zz, X, D, seed0 = 200) {
+  inits <- lapply(seq_len(N_CHAINS), function(c) {
+    s <- starts[[c]]
+    list(phi = s$phi, prec_s2 = 1 / s$sigma2, prec_t2 = 1 / s$tau2,
+         .RNG.name = "base::Mersenne-Twister", .RNG.seed = seed0 + c)
+  })
+  t0 <- proc.time()[["elapsed"]]
+  jm <- jags.model(textConnection(jags_code),
+                   data = list(z = zz, X = X, D = D, n = length(zz), p = ncol(X),
+                               V = V_beta, a_s = hyp_s2[1], b_s = hyp_s2[2],
+                               a_t = hyp_t2[1], b_t = hyp_t2[2],
+                               phi_min = phi_lim[1], phi_max = phi_lim[2]),
+                   inits = inits, n.chains = N_CHAINS, n.adapt = JG_ADAPT,
+                   quiet = TRUE)
+  update(jm, JG_BURN, progress.bar = "none")
+  sam <- coda.samples(jm, c("beta", "sigma2", "tau2", "phi"),
+                      n.iter = JG_ITER, thin = JG_THIN, progress.bar = "none")
+  el <- proc.time()[["elapsed"]] - t0
+  chains <- lapply(sam, function(ch) {
+    m <- as.matrix(ch)[, c("beta[1]", "beta[2]", "beta[3]", "sigma2", "tau2", "phi")]
+    colnames(m) <- par_names
+    mcmc(m)
+  })
+  list(draws = mcmc.list(chains), time = el)
+}
+```
+
+Both samplers run 3 chains from the same over-dispersed starting values and keep 1 000 draws per chain (3 000 in total). For `spLM`, each chain has 50 000 iterations; the first 25 000 are discarded and the rest are thinned by 25 For JAGS, each chain has 1 000 adaptation iterations, 4 000 burn-in iterations and 5 000 sampling iterations thinned by 5. The numbers of raw iterations differ because one iteration does not cost the same amount of work in the two programs; efficiency is therefore compared through the effective sample size per second.
+
+## Part II: Posterior estimation and diagnostics
+
+```{r}
+#| label: fit-full
+#| cache: true
+fit_sp <- run_splm(df_std, coords_s)
+fit_jg <- run_jags(df_std$z_std, X_mat_s, D_mat_s)
+```
+
+### 2.1 Convergence and efficiency
+
+```{r}
+#| label: diagnostics
+diag_tab <- function(fit, label) {
+  ml  <- fit$draws
+  s   <- summary(ml)
+  ess <- effectiveSize(ml)
+  rh  <- gelman.diag(ml, autoburnin = FALSE, multivariate = FALSE)$psrf[, 1]
+  data.frame(
+    Method = label, Parameter = par_names,
+    Mean = s$statistics[par_names, "Mean"],
+    SD = s$statistics[par_names, "SD"],
+    MCSE = s$statistics[par_names, "Time-series SE"],
+    `2.5%` = s$quantiles[par_names, "2.5%"],
+    `50%` = s$quantiles[par_names, "50%"],
+    `97.5%` = s$quantiles[par_names, "97.5%"],
+    Rhat = rh[par_names], ESS = ess[par_names],
+    `ESS/s` = ess[par_names] / fit$time,
+    check.names = FALSE, row.names = NULL
+  )
+}
+tab_sp <- diag_tab(fit_sp, "spBayes")
+tab_jg <- diag_tab(fit_jg, "JAGS")
+
+knitr::kable(tab_sp, digits = 3, row.names = FALSE,
+  caption = sprintf("spBayes::spLM, standardised scale (total time %.1f s, including spRecover).", fit_sp$time))
+knitr::kable(tab_jg, digits = 3, row.names = FALSE,
+  caption = sprintf("rjags, standardised scale (total time %.1f s, including compilation, adaptation and burn-in).", fit_jg$time))
+```
+
+```{r}
+#| label: traces
+#| fig-width: 10
+#| fig-height: 6
+trace_df <- do.call(rbind, lapply(list(spBayes = fit_sp, JAGS = fit_jg), function(f) {
+  do.call(rbind, lapply(seq_along(f$draws), function(c) {
+    m <- as.matrix(f$draws[[c]])
+    data.frame(iter = rep(seq_len(nrow(m)), ncol(m)),
+               Parameter = rep(colnames(m), each = nrow(m)),
+               value = as.vector(m), chain = factor(c))
+  }))
+}))
+trace_df$Method <- rep(c("spBayes", "JAGS"),
+                       times = c(nrow(trace_df) / 2, nrow(trace_df) / 2))
+
+ggplot(subset(trace_df, Parameter %in% c("beta0", "sigma2", "tau2", "phi")),
+       aes(iter, value, colour = chain)) +
+  geom_line(linewidth = 0.2) +
+  facet_grid(Parameter ~ Method, scales = "free_y") +
+  labs(x = "Retained draw", y = NULL, title = "Trace plots (3 chains per sampler)") +
+  theme_minimal()
+```
+
+```{r}
+#| label: conv-summary
+max_rhat <- c(spBayes = max(tab_sp$Rhat), JAGS = max(tab_jg$Rhat))
+min_ess  <- c(spBayes = min(tab_sp$ESS),  JAGS = min(tab_jg$ESS))
+```
+
+The largest $\hat R$ is `r fmt(max_rhat["spBayes"])` for `spBayes` and `r fmt(max_rhat["JAGS"])` for JAGS. The smallest effective sample size is `r fmt(min_ess["spBayes"], 0)` and `r fmt(min_ess["JAGS"], 0)` respectively (out of 3 000 retained draws). We treat the chains as reliable when $\hat R < 1.01$ and ESS $> 400$ for every parameter.
+
+The efficiency comparison uses ESS per second of total computing time, as reported in the tables. For JAGS, this time includes model compilation, adaptation and burn-in. For `spLM`, it includes the burn-in iterations and the recovery of $\beta$ by `spRecover`. The decay $\phi$ was harder to estimate than other parameter for both samplers, because it is weakly identified with 85 stations. $\sigma^2$ has the largest ESS for both methods, but it still high enough to be trusted (2271 for spBayes and 1392 for rjags).
+
+One thing worth to be noted is that spLM took 22.8 s to run while rjags took 70.6 s, which makes that the ESS per second is way higher for spBayes.
+
+### 2.2 Posterior agreement
+
+```{r}
+#| label: agreement
+agree <- data.frame(
+  Parameter = par_names,
+  `Mean (spBayes)` = tab_sp$Mean,
+  `Mean (JAGS)` = tab_jg$Mean,
+  Difference = tab_sp$Mean - tab_jg$Mean,
+  `Combined MCSE` = sqrt(tab_sp$MCSE^2 + tab_jg$MCSE^2),
+  check.names = FALSE
+)
+agree$`Std. difference` <- agree$Difference / agree$`Combined MCSE`
+agree$`SD ratio (spBayes/JAGS)` <- tab_sp$SD / tab_jg$SD
+knitr::kable(agree, digits = 3, row.names = FALSE,
+  caption = "Posterior means compared with their Monte Carlo standard errors (standardised scale).")
+```
+
+```{r}
+#| label: densities
+#| fig-width: 10
+#| fig-height: 5
+dens_df <- rbind(
+  data.frame(Method = "spBayes", stack(as.data.frame(as.matrix(fit_sp$draws)))),
+  data.frame(Method = "JAGS",    stack(as.data.frame(as.matrix(fit_jg$draws))))
+)
+names(dens_df)[2:3] <- c("value", "Parameter")
+ggplot(dens_df, aes(value, colour = Method)) +
+  geom_density() +
+  facet_wrap(~ Parameter, scales = "free", ncol = 3) +
+  labs(x = NULL, y = "Posterior density", title = "Marginal posterior densities") +
+  theme_minimal()
+```
+
+Because both samplers target the same posterior, the posterior means should differ only by an amount comparable to their Monte Carlo error. A standardised difference larger than about 2–3 in absolute value would indicate a translation error between the two parametrisations or a convergence problem. The largest absolute standardised difference here is `r fmt(max(abs(agree[["Std. difference"]])), 2)` for the distribution of $\sigma^2$, but as it was said earlier its $\hat R$ and ESS are good enough.
+
+### 2.3 Interpretable quantities on the original scale
+
+```{r}
+#| label: original-scale
+orig_q <- function(fit, label) {
+  m <- as.matrix(fit$draws)
+  q <- cbind(
+    `sigma2 (m^2)` = m[, "sigma2"] * z_sd^2,
+    `tau2 (m^2)` = m[, "tau2"] * z_sd^2,
+    `slope x (m per km)` = m[, "beta1"] * z_sd / 100,
+    `slope y (m per km)` = m[, "beta2"] * z_sd / 100,
+    `rho = 1/phi (km)` = 100 / m[, "phi"],
+    `practical range 3/phi (km)` = 300 / m[, "phi"]
+  )
+  data.frame(Method = label, Quantity = colnames(q),
+             Median = apply(q, 2, median),
+             `2.5%` = apply(q, 2, quantile, 0.025),
+             `97.5%` = apply(q, 2, quantile, 0.975),
+             check.names = FALSE, row.names = NULL)
+}
+knitr::kable(rbind(orig_q(fit_sp, "spBayes"), orig_q(fit_jg, "JAGS")),
+             digits = 2, row.names = FALSE,
+             caption = "Posterior medians and 95 % credible intervals on the original scale.")
+```
+
+The slopes are given in metres of piezometric head per kilometre. As in Homework 1, both are negative: the head decreases from the south-west to the north-east. The width of the credible interval for the practical range shows how weakly the data identify the spatial decay.
+
+## Part III: Posterior predictive intervals on a $20 \times 20$ grid
+
+All predictions use the same function, applied to the posterior draws of each sampler. For each draw $(\beta, \sigma^2, \tau^2, \phi)$, with $\Sigma = \sigma^2 R(\phi) + \tau^2 I$ and $c_0 = \sigma^2 e^{-\phi\, d_0}$, a value is drawn from
+
+$$
+Z(s_0) \mid \mathbf z, \theta \sim N\!\left(x_0^\top\beta + c_0^\top\Sigma^{-1}(\mathbf z - X\beta),\; \sigma^2 + \tau^2 - c_0^\top\Sigma^{-1}c_0\right).
+$$
+
+This is the predictive distribution of a new measurement, nugget included, and its draws are back-transformed to metres.
+
+```{r}
+#| label: krige-fun
+# Returns an m x S matrix of predictive draws (standardised scale)
+krige_draws <- function(draws, zz, Xo, Xn, Do, D0) {
+  S <- nrow(draws); m <- nrow(Xn); no <- length(zz)
+  out <- matrix(NA_real_, m, S)
+  for (s in seq_len(S)) {
+    b  <- draws[s, c("beta0", "beta1", "beta2")]
+    s2 <- draws[s, "sigma2"]; t2 <- draws[s, "tau2"]; ph <- draws[s, "phi"]
+    R  <- chol(s2 * exp(-ph * Do) + diag(t2, no))
+    A  <- backsolve(R, s2 * exp(-ph * D0), transpose = TRUE)   # R^{-T} c0
+    r  <- backsolve(R, zz - Xo %*% b, transpose = TRUE)
+    mu <- Xn %*% b + crossprod(A, r)
+    v  <- pmax(s2 + t2 - colSums(A^2), 1e-12)
+    out[, s] <- rnorm(m, mu, sqrt(v))
+  }
+  out
+}
+to_metres <- function(d) d * z_sd + z_mean
+
+summ_pred <- function(dm) data.frame(
+  mean   = rowMeans(dm),
+  median = apply(dm, 1, median),
+  lower  = apply(dm, 1, quantile, 0.025),
+  upper  = apply(dm, 1, quantile, 0.975)
+)
+```
+
+```{r}
+#| label: grid-pred
+#| cache: true
+set.seed(2026)
+pg_sp <- to_metres(krige_draws(as.matrix(fit_sp$draws), df_std$z_std,
+                               X_mat_s, X_grid, D_mat_s, D_grid))
+pg_jg <- to_metres(krige_draws(as.matrix(fit_jg$draws), df_std$z_std,
+                               X_mat_s, X_grid, D_mat_s, D_grid))
+g_sp <- cbind(Method = "spBayes", grid_df[, c("x", "y")], summ_pred(pg_sp))
+g_jg <- cbind(Method = "JAGS",    grid_df[, c("x", "y")], summ_pred(pg_jg))
+g_all <- rbind(g_sp, g_jg)
+g_all$width <- g_all$upper - g_all$lower
+```
+
+```{r}
+#| label: maps
+#| fig-width: 10
+#| fig-height: 7
+mp <- rbind(
+  data.frame(g_all[, c("Method", "x", "y")], value = g_all$lower,  what = "Lower bound (2.5%)"),
+  data.frame(g_all[, c("Method", "x", "y")], value = g_all$median, what = "Median"),
+  data.frame(g_all[, c("Method", "x", "y")], value = g_all$upper,  what = "Upper bound (97.5%)")
+)
+mp$what <- factor(mp$what, levels = c("Lower bound (2.5%)", "Median", "Upper bound (97.5%)"))
+
+ggplot(mp, aes(x, y, fill = value)) +
+  geom_raster() +
+  geom_point(data = df, aes(x, y), inherit.aes = FALSE, size = 0.7, alpha = 0.7) +
+  facet_grid(Method ~ what) +
+  coord_equal() +
+  scale_fill_viridis_c(name = "Head (m)") +
+  labs(x = "x (km)", y = "y (km)",
+       title = "Posterior predictive median and 95% interval bounds (20x20 grid)") +
+  theme_minimal()
+```
+
+```{r}
+#| label: width-map
+#| fig-width: 9
+#| fig-height: 4
+ggplot(g_all, aes(x, y, fill = width)) +
+  geom_raster() +
+  geom_point(data = df, aes(x, y), inherit.aes = FALSE, size = 0.7, alpha = 0.7) +
+  facet_wrap(~ Method) +
+  coord_equal() +
+  scale_fill_viridis_c(name = "Width (m)", option = "magma") +
+  labs(x = "x (km)", y = "y (km)", title = "Width of the 95% predictive intervals") +
+  theme_minimal()
+```
+
+The predicition and width maps are as expected very similar for the two packages, let's see how the agreement can be measured. 
+
+```{r}
+#| label: grid-agreement
+grid_cmp <- data.frame(
+  `Correlation of medians` = cor(g_sp$median, g_jg$median),
+  `Max abs. diff. of medians (m)` = max(abs(g_sp$median - g_jg$median)),
+  `Mean abs. diff. of medians (m)` = mean(abs(g_sp$median - g_jg$median)),
+  `Mean width spBayes (m)` = mean(g_sp$upper - g_sp$lower),
+  `Mean width JAGS (m)` = mean(g_jg$upper - g_jg$lower),
+  check.names = FALSE
+)
+knitr::kable(grid_cmp, digits = 3,
+             caption = "Agreement between the two samplers on the 20x20 grid.")
+```
+
+The two prediction surfaces differ by at most `r fmt(grid_cmp[[2]], 1)` m, and by `r fmt(grid_cmp[[3]], 1)` m on average. The mean interval widths are `r fmt(grid_cmp[[4]], 1)` m for `spBayes` and `r fmt(grid_cmp[[5]], 1)` m for JAGS. As expected, the intervals are widest in the sparsely sampled corners of the domain.
+
+## Part IV: Out-of-sample comparison
+
+Both samplers are re-run from scratch on each training fold (about 68 stations), with the same settings and the same folds, and evaluated on the held-out fold (about 17 stations). The scores are computed on the original scale (metres):
+
+-   RMSE of the posterior predictive mean;
+-   CRPS, estimated empirically from the predictive draws as $E|X - y| - \tfrac12 E|X - X'|$;
+-   the 95 % interval score $\text{IS}_{95} = (u - l) + \tfrac{2}{0.05}(l - y)_+ + \tfrac{2}{0.05}(y - u)_+$;
+-   empirical coverage and mean width of the 95 % intervals.
+
+```{r}
+#| label: score-fun
+score_draws <- function(y, dm) {
+  sp <- summ_pred(dm)
+  crps <- sapply(seq_along(y), function(i) {
+    x <- sort(dm[i, ]); m <- length(x)
+    mean(abs(x - y[i])) - sum((2 * seq_len(m) - m - 1) * x) / m^2
+  })
+  data.frame(y = y, pred = sp$mean, lower = sp$lower, upper = sp$upper,
+             CRPS = crps,
+             IS95 = (sp$upper - sp$lower) + 40 * pmax(sp$lower - y, 0) +
+                    40 * pmax(y - sp$upper, 0),
+             covered = y >= sp$lower & y <= sp$upper,
+             width = sp$upper - sp$lower)
+}
+```
+
+```{r}
+#| label: cv-5fold
+#| cache: true
+K <- 5
+set.seed(2026)
+fold <- sample(rep(seq_len(K), length.out = n))
+
+cv_runs <- lapply(seq_len(K), function(k) {
+  tr <- which(fold != k); te <- which(fold == k)
+  Xo <- X_mat_s[tr, , drop = FALSE]; Xn <- X_mat_s[te, , drop = FALSE]
+  Do <- D_mat_s[tr, tr]; D0 <- D_mat_s[tr, te, drop = FALSE]
+  zt <- df_std$z_std[tr]
+
+  f_sp <- run_splm(df_std[tr, ], coords_s[tr, , drop = FALSE], seed0 = 100 + 10 * k)
+  f_jg <- run_jags(zt, Xo, Do, seed0 = 200 + 10 * k)
+
+  set.seed(3000 + k)
+  d_sp <- to_metres(krige_draws(as.matrix(f_sp$draws), zt, Xo, Xn, Do, D0))
+  d_jg <- to_metres(krige_draws(as.matrix(f_jg$draws), zt, Xo, Xn, Do, D0))
+
+  conv <- function(f) c(
+    max_Rhat = max(gelman.diag(f$draws, autoburnin = FALSE,
+                               multivariate = FALSE)$psrf[, 1]),
+    min_ESS  = min(effectiveSize(f$draws)),
+    time_s   = f$time)
+
+  list(
+    scores = rbind(
+      cbind(Method = "spBayes", fold = k, id = te, score_draws(z[te], d_sp)),
+      cbind(Method = "JAGS",    fold = k, id = te, score_draws(z[te], d_jg))),
+    conv = rbind(data.frame(Method = "spBayes", fold = k, t(conv(f_sp))),
+                 data.frame(Method = "JAGS",    fold = k, t(conv(f_jg))))
+  )
+})
+cv_res  <- do.call(rbind, lapply(cv_runs, `[[`, "scores"))
+cv_conv <- do.call(rbind, lapply(cv_runs, `[[`, "conv"))
+```
+
+```{r}
+#| label: cv-conv
+knitr::kable(cv_conv, digits = 3, row.names = FALSE,
+  caption = "Convergence diagnostics of the cross-validation fits (worst parameter in each fold).")
+```
+
+JAGS method is alway more than 3 times longer the spBayes method, always with lower ESS.
+```{r}
+#| label: cv-table
+cv_tab <- do.call(rbind, lapply(split(cv_res, cv_res$Method), function(a) {
+  data.frame(
+    Method = a$Method[1],
+    `RMSE (m)` = sqrt(mean((a$y - a$pred)^2)),
+    `CRPS (m)` = mean(a$CRPS),
+    `IS95 (m)` = mean(a$IS95),
+    `Coverage (%)` = 100 * mean(a$covered),
+    check.names = FALSE
+  )
+}))
+knitr::kable(cv_tab, digits = 2, row.names = FALSE,
+  caption = "5-fold cross-validation scores (same folds for both samplers).")
+```
+
+The benchmarks are similar for both methods. JAGS has a coverage slightly above the 95% wanted, but is doing slightly better in the interval score. 
+```{r}
+#| label: cv-paired
+# Paired differences per station (spBayes - JAGS)
+wide <- merge(subset(cv_res, Method == "spBayes"), subset(cv_res, Method == "JAGS"),
+              by = "id", suffixes = c("_sp", "_jg"))
+paired <- data.frame(
+  Score = c("Squared error (m^2)", "CRPS (m)", "IS95 (m)"),
+  `Mean difference` = c(mean((wide$y_sp - wide$pred_sp)^2 - (wide$y_jg - wide$pred_jg)^2),
+                        mean(wide$CRPS_sp - wide$CRPS_jg),
+                        mean(wide$IS95_sp - wide$IS95_jg)),
+  `SE of difference` = c(sd((wide$y_sp - wide$pred_sp)^2 - (wide$y_jg - wide$pred_jg)^2),
+                         sd(wide$CRPS_sp - wide$CRPS_jg),
+                         sd(wide$IS95_sp - wide$IS95_jg)) / sqrt(nrow(wide)),
+  check.names = FALSE
+)
+knitr::kable(paired, digits = 3, row.names = FALSE,
+  caption = "Paired score differences (spBayes minus JAGS) over the 85 held-out stations.")
+```
+
+The two samplers fit the same model, so the cross-validation scores are expected to be almost identical. Any remaining gap comes only from Monte Carlo variability in the posterior and predictive draws. The paired differences above should therefore be compared with their standard errors, and small differences should not be used to rank the two programs.
+
+The main difference between the two methods is a 2 point gap in the interval score in favour of JAGS. However it comes with a standard error of the difference of 1.5, the decrease is thus still marginal.
+
+## Conclusion
+
+
+We fitted one Gaussian geostatistical model to the Wolfcamp data, with a linear trend, exponential covariance, a nugget and an estimated decay $\phi$, using two independent implementations: a specialised sampler (`spBayes::spLM`) and a general-purpose one (JAGS). The priors and the parametrisation were the same in both, and predictions were computed with the same kriging function.
+
+-   **Posterior agreement:** with converged chains (maximum $\hat R$ = `r fmt(max(max_rhat))`), the posterior means differ by at most `r fmt(max(abs(agree[["Std. difference"]])), 2)` combined Monte Carlo standard errors, and the marginal posterior densities overlap. The two programs give the same inference, as they should.
+-   **Prediction:** the grid predictions and the cross-validation scores are practically indistinguishable (RMSE `r fmt(cv_tab[cv_tab$Method == "spBayes", "RMSE (m)"], 1)` m for `spBayes` versus `r fmt(cv_tab[cv_tab$Method == "JAGS", "RMSE (m)"], 1)` m for JAGS; IS95 `r fmt(cv_tab[cv_tab$Method == "spBayes", "IS95 (m)"], 1)` m versus `r fmt(cv_tab[cv_tab$Method == "JAGS", "IS95 (m)"], 1)` m). The differences are within Monte Carlo error, they are no larger than what you would get by rerunning the same sampler with another seed.
+-   **Computation:** the main difference between the two implementations is computational. `spLM` performs cheap, compiled block computations on the marginal likelihood but needs tuning (here, adaptive Metropolis). JAGS needs no tuning, but each iteration costs more because it updates the covariance parameters one at a time on a generic graph of $n^2$ nodes. The ESS per second in Part II summarises this trade-off for each parameter and shows that spLM is indeed more efficient than JAGS.
+
+# Use of AI
+
+We used AI assistants (Claude, by Anthropic) for this homework. It helped us understand some of the concepts, write the R and JAGS code for the common model, the shared kriging function, the convergence diagnostics, the scoring rules and the cross-validation. We checked the code and wrote the interpretation of the results.
