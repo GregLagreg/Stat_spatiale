@@ -251,7 +251,7 @@ On the standardised scale, all three `bmstdr` options agree closely on the linea
 - **MCMC convergence (`stan`):** With 2 chains of 1 000 iterations (500 burn-in), `stan` achieves $\hat{R} < 1.05$ for the slopes and variance components ($\beta_1, \beta_2, \sigma^2, \tau^2$), but shows $\hat{R} = 1.137$ and a low effective sample size ($n_{\text{eff}} = 14$) for the intercept $\beta_0$ (and $n_{\text{eff}}$ between 33 and 92 for the other parameters). This indicates slow mixing in the joint sampling of the intercept and the spatial field, meaning that `stan` would require longer chains for full convergence.
 - **Computation time:** The runtime differences are substantial: `none` finishes in **6.23 s**, `spBayes` takes **104.94 s** (\~17 times slower), and `stan` takes **628.96 s** (\~100 times slower than `none` and \~6 times slower than `spBayes`).
 
-## Part II: Posterior predictive intervals on a \$20 \\times 20\$ grid
+## Part II: Posterior predictive intervals on a $20 \times 20$ grid
 
 We construct the $20 \times 20$ grid covering the Wolfcamp domain (as in Homework 1) and compute the pointwise predictive median and 95 % posterior predictive intervals for both packages.
 
