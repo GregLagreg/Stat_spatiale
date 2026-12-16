@@ -87,7 +87,7 @@ $$
 The GEV approach keeps only one value per year. The peaks-over-threshold approach instead uses every observation above a high threshold $u$. By the **Pickands–Balkema–de Haan theorem**, if the block maxima are approximately GEV, then for $u$ large enough the excesses $Y = X - u$, given $X > u$, approximately follow a **Generalised Pareto distribution**:
 
 $$
-H(y) = P(X - u \le y \mid X > u) = 1 - \left( 1 + \frac{\xi\, y}{\sigma_u} \right)_+^{-1/\xi},
+H(y) = P(X - u \le y \mid X > u) = 1 - \left( 1 + \frac{\xi\, y}{\sigma_u} \right)^{-1/\xi},
 \qquad y > 0,\ \sigma_u > 0,
 $$
 
@@ -108,16 +108,6 @@ $$
 
 so the $T$-year return level is obtained with $m = T \times n_y$.
 
-### Inference and assumptions
-
-In both models the parameters $\theta$ are estimated by **maximum likelihood** (package `ismev`). For example, for $k$ annual maxima $z_1, \dots, z_k$ and $\xi \neq 0$:
-
-$$
-\ell(\mu, \sigma, \xi) = -k \log \sigma - \left( 1 + \frac{1}{\xi} \right) \sum_{i=1}^{k} \log\left[ 1 + \xi \frac{z_i - \mu}{\sigma} \right] - \sum_{i=1}^{k} \left[ 1 + \xi \frac{z_i - \mu}{\sigma} \right]^{-1/\xi}.
-$$
-
-The uncertainty on return levels is quantified with the **delta method**, $\operatorname{Var}(\hat z_T) \approx \nabla z_T^{\top}\, V\, \nabla z_T$, where $V$ is the estimated covariance matrix of $\hat\theta$. The Gumbel hypothesis $\xi = 0$ is tested with the deviance $D = 2\{\ell_1 - \ell_0\} \sim \chi^2_1$. Both models assume that the annual maxima, or the cluster peaks, are approximately **independent and identically distributed**. We check this with autocorrelation functions, the Ljung–Box test and the Mann–Kendall trend test, and we decluster the threshold exceedances. With only 20 years of data, the 500- and 1000-year return levels require a strong extrapolation, so their uncertainty is a central part of the analysis.
-
 The workflow is:
 
 1.  extract the annual maxima, justify the one-year block and check the i.i.d. assumption;
@@ -125,7 +115,7 @@ The workflow is:
 3.  compute the GEV return levels for $T = 100, 200, 500, 1000$ years with 95 % confidence intervals;
 4.  fit a GPD to the threshold exceedances (threshold selection, declustering), derive the return levels and compare them with the GEV results.
 
-### Question 1
+### Question 1 : Finding an appropriate time window
 
 ```{r}
 #| label: seasonality
@@ -140,6 +130,14 @@ dati_long |>
   labs(title = "Month of occurrence of the annual maximum", y = "Number of years")
 
 ```
+
+The bar charts show a strong seasonality of extreme rainfall. At all four stations, the annual maxima occur almost exclusively during the wet season, from September to March. No annual maximum is observed between June and August, and only three occur in April–May (two at S4219 in May, one at S4220 in May). The autumn months (October–December) dominate at S4219, S4220 and S4238, with 14, 16 and 13 of the 20 maxima respectively. S4237 behaves slightly differently: half of its maxima occur between January and March, which suggests a later rainy season at this station.
+
+This pattern has two implications for the block maxima approach:
+
+- **Choice of the block.** A one-year block is appropriate: every block contains a complete wet season, so each annual maximum comes from the same rainfall regime and the maxima can be considered identically distributed. Shorter blocks (e.g. monthly or seasonal) would mix maxima from very different regimes, and many of them, those from summer months, would not be extreme at all.
+
+- **Independence.** The wet season overlaps two calendar years (September–March). A single rainy period in late December and early January could therefore produce the maxima of two consecutive years, which would create dependence between them. This risk appears limited here because most maxima occur in October–November. It is checked formally below with the autocorrelation functions and the Ljung–Box test. A hydrological year (September–August) would be a natural alternative if dependence were detected.
 
 ```{r}
 #| label: annual-maxima
@@ -156,6 +154,14 @@ ggplot(ann_max, aes(year, maxima)) +
   labs(title = "Annual maxima by station", y = "Max daily rainfall (mm)")
 
 ```
+
+The annual maxima fluctuate around a stable level at all four stations, and no systematic upward or downward trend is visible over 1951–1970. At S4220 the maxima are somewhat higher before 1959 than afterwards. This difference is moderate, however, and is not supported by the Mann–Kendall test (see below). The series are therefore consistent with the **identically distributed** assumption.
+
+Each station has a few isolated peaks well above the typical annual maximum: about 258 mm in 1958 at S4219, about 280 mm in 1959 and 307 mm in 1964 at S4238, and around 170–180 mm in 1954, 1964 and 1966 at S4237. Such occasional very large values, compared with a bulk of maxima between roughly 50 and 150 mm, suggest a right-skewed distribution with a possibly heavy upper tail (\$\\xi \\geq 0\$). This is assessed formally in Question 2.
+
+The series also show a "saw-tooth" pattern, especially at S4220 and S4238: a high maximum is often followed by a low one. This gives the negative lag-1 autocorrelations reported below. With only 20 observations, such a pattern can easily arise by chance, and there is no physical mechanism that would make a wet year systematically followed by a dry one. Its significance is tested with the Ljung–Box test.
+
+Finally, 1964 is a high year at three stations (S4219, S4237 and S4238), which points to **spatial dependence** between the stations: the same large-scale rainfall events affect several of them. This does not violate the model assumptions, since the GEV is fitted separately to each station. It would, however, have to be taken into account in a joint (multivariate or spatial) analysis.
 
 ```{r}
 #| label: iid-check
@@ -190,7 +196,15 @@ knitr::kable(iid_tab, digits = 3,
              caption = "Independence and stationarity checks of annual maxima")
 ```
 
-### Question 2
+The Mann–Kendall test detects no monotonic trend at any station (Kendall's $\\tau$ between $-0.16$ and $0.05$, p-values between 0.33 and 0.75). The stationarity assumption is therefore supported.
+
+For independence, the sample autocorrelations stay within the approximate 95% bands ($\pm 1.96/\sqrt{20} \approx \pm 0.44$) at S4219 and S4237, and the Ljung–Box tests are not significant ($p = 0.64$ and $p = 0.25$). At S4220 the lag-1 autocorrelation ($\hat{\rho}_1 = -0.44$) lies at the edge of the band, but the Ljung–Box test is not significant ($p = 0.07$). S4238 is the only station where the Ljung–Box test rejects independence at the 5% level ($p = 0.023$), mainly because of the lag-1 autocorrelation of $\hat{\rho}_1 = -0.41$. Three remarks qualify this result. First, with four stations tested, one p-value below $0.05$ is not unlikely by chance alone (probability of about $1 - 0.95^4 \approx 0.19$). Second, with only $n = 20$ observations these estimates are very imprecise. Third, the dependence is negative (a wet year tends to be followed by a drier one), so it does not produce clusters of extremes and should not bias the return levels upwards. We therefore treat the annual maxima as approximately i.i.d. at all stations, while keeping in mind that the standard errors at S4238 may be slightly inaccurate.
+
+### Choice of the block size
+
+Using one-year blocks leaves only $n = 20$ maxima per station, so the parameter estimates, and especially the shape parameter $\xi$, will be uncertain. Shorter blocks would give more data but are not appropriate here. Monthly or seasonal maxima would come from different rainfall regimes (wet autumn–winter versus dry summer), which violates the identically distributed assumption. With 59–74% dry days, many short blocks would contain few rainy days, so the GEV approximation would be poor and $\xi$ would be biased. Maxima of adjacent short blocks would also be more dependent. The annual block is thus the standard bias–variance compromise for daily rainfall. The loss of information is addressed in Question 4 with the peaks-over-threshold (GPD) approach, which uses all large events rather than a single value per year.
+
+### Question 2 : Estimating the GEV model
 
 ```{r}
 #| label: gev-fit-all
@@ -212,16 +226,39 @@ knitr::kable(gev_tab, digits = 3,
              caption = "GEV maximum likelihood estimates by station")
 ```
 
+The location parameter $\mu$, which describes the typical annual maximum, separates the stations into two groups. It is about $105$ mm at S4219 and S4238, and lower at S4220 ($\hat{\mu} = 77.2$ mm) and S4237 ($\hat{\mu} = 66.9$ mm). The scale parameter $\sigma$, which measures the year-to-year spread of the maxima, is largest at S4238 ($\hat{\sigma} = 39.7$ mm). This matches its two exceptional maxima of about $280$ and $307$ mm. It is smallest at S4237 ($\hat{\sigma} = 20.6$ mm).
+
+The shape parameter is positive at all four stations, which points to heavy-tailed (Fréchet-type) behaviour, as is usual for daily rainfall. At S4219, S4220 and S4238 the estimates ($\hat{\xi} = 0.19$, $0.08$ and $0.18$) fall within the range commonly reported for daily precipitation. However, all four Wald confidence intervals ($\hat{\xi} \pm 1.96\,\widehat{\text{se}}$) contain $0$. With only $n = 20$ maxima per station, the data therefore cannot distinguish a heavy tail from the light-tailed Gumbel case ($\xi = 0$). This is tested formally below.
+
+S4237 stands out with $\hat{\xi} = 0.72$ and a large standard error ($0.45$). A value $\xi \geq 0.5$ implies an infinite variance, and the upper limit of the interval ($1.60$) would even imply an infinite mean, which is physically implausible for rainfall. This estimate is driven by the shape of the sample: many low maxima (about $50$–$70$ mm) together with three large values of about $170$–$180$ mm. It should therefore be interpreted with caution, and the return levels at S4237 for long return periods will be highly uncertain. Finally, with such small samples the likelihood for $\xi$ is often asymmetric, so profile-likelihood intervals would be more reliable than the symmetric Wald intervals reported here.
+
 ```{r}
 #| label: gev-diagnostics
 #| fig-height: 8
+#| fig-width: 10
 # Diagnostic plots for each station: probability plot, quantile plot,
 # return level plot and density plot
 for (s in stations) {
-  cat("\n", s, "\n")
+  op <- par(oma = c(0, 0, 3, 0))   # top outer margin for the station title
   gev.diag(gev_fits[[s]])
+  mtext(paste("GEV diagnostic plots -", s), side = 3, outer = TRUE,
+        line = 1, cex = 1.4, font = 2)
+  par(op)
 }
+
 ```
+
+For each station, four diagnostic plots were examined to check whether the fitted GEV describes the 20 annual maxima adequately. The probability plot compares the empirical and model probabilities and mainly reflects the centre of the distribution. The quantile plot compares observed and model quantiles and is more sensitive to the upper tail, which is the most important part for extremes. The return level plot shows the estimated return level $z_p$ against the return period (log scale) with $95\%$ confidence bands, and the density plot compares the fitted density with the histogram of the maxima, although this last plot is not very informative with $n = 20$.
+
+**S4219.** The fit is good. The points of the probability and quantile plots lie close to the diagonal, and only the largest maximum ($258$ mm in 1958) lies slightly above the line. The empirical return levels follow the fitted curve, which is convex, consistent with $\hat{\xi} = 0.19$. The confidence band is narrow for short return periods but widens quickly beyond $20$ years, the length of the record.
+
+**S4220.** The fit is also good, and it is the closest to a straight line. Probability and quantile plots follow the diagonal, with small deviations for the three largest values. The return level curve is almost linear on the log scale, in line with $\hat{\xi} = 0.08$, close to the Gumbel case. The confidence band is again wide for long return periods.
+
+**S4237.** The fit is poor in the upper tail. The probability plot shows an S-shaped pattern, and in the quantile plot the intermediate maxima ($100$–$130$ mm) lie above the line, while the largest observation ($180$ mm) corresponds to a model quantile of about $290$ mm. The model therefore strongly overestimates the most extreme values. The return level curve rises very steeply (about $800$ mm for $100$ years and about $4000$ mm for $1000$ years), which is physically unrealistic, and the lower confidence band even becomes negative. This reflects the unstable estimate $\hat{\xi} = 0.72$ (standard error $0.45$), which implies an infinite variance when $\xi \geq 0.5$. Long-period return levels at S4237 are therefore not reliable.
+
+**S4238.** The fit is acceptable overall. The probability plot lies close to the diagonal, with only a slight dip for intermediate probabilities. Up to about $180$ mm the quantile plot follows the line, but the two largest maxima ($280$ mm in 1959 and $307$ mm in 1964) lie clearly above it: their model quantiles are only about $220$ and $265$ mm. In contrast to S4237, the GEV here tends to *underestimate* the most extreme observations. In the return level plot, the $280$ mm event lies near the upper confidence band, and the estimated $1000$-year return level (about $640$ mm) comes with a very wide interval.
+
+**Summary.** The GEV is adequate for S4219 and S4220, acceptable with a slight underestimation of the tail for S4238, and unsatisfactory for S4237. In all cases, the confidence bands are very wide beyond a return period of about $20$ years, because only $20$ annual maxima are available. The return levels for $500$ and $1000$ years are strong extrapolations and should be interpreted with caution.
 
 ```{r}
 #| label: gumbel-test
@@ -239,51 +276,149 @@ knitr::kable(lrt, digits = 3,
 
 ```
 
-### Question 3
+$H_0$ is not rejected at the $5\%$ level at any station, which agrees with the Wald confidence intervals for $\xi$, all of which include zero. The evidence against the Gumbel model is weakest at S4220 ($p = 0.754$, $\hat{\xi} = 0.08$) and strongest at S4237 ($p = 0.089$), where the estimate $\hat{\xi} = 0.72$ suggests a heavy tail but is highly uncertain. With only $20$ annual maxima per station, the test has low power: failing to reject $\xi = 0$ does not prove that the tail is exponential, only that the data cannot distinguish it from a slightly heavy tail. The Gumbel model would give lower-variance return levels, but it may underestimate them if $\xi$ is truly positive. We therefore keep the GEV for the return level analysis, which is the more cautious choice.
+
+### Question 3 : Simulation od the GEV model
 
 ```{r}
-#| label: gev-return-levels
+#| label: gev-return-levels}
 return_periods <- c(100, 200, 500, 1000)
 
-# GEV return level and delta-method standard error (Coles, 2001, eq. 3.10)
+# ---- GEV negative log-likelihood, re-parametrised in (z_T, sigma, xi) ----
+gev_nll_z <- function(par, x, T) {
+  zT <- par[1]; sigma <- par[2]; xi <- par[3]
+  if (sigma <= 0) return(1e10)
+  y  <- -log(1 - 1 / T)
+  if (abs(xi) < 1e-6) {
+    mu <- zT + sigma * log(y)
+    t  <- exp(-(x - mu) / sigma)
+    return(length(x) * log(sigma) + sum((x - mu) / sigma) + sum(t))
+  }
+  mu <- zT + sigma / xi * (1 - y^(-xi))
+  w  <- 1 + xi * (x - mu) / sigma
+  if (any(w <= 0)) return(1e10)
+  length(x) * log(sigma) + sum((1 + 1 / xi) * log(w)) + sum(w^(-1 / xi))
+}
+
+# Profile log-likelihood of z_T: multi-start optimisation over (sigma, xi)
+prof_ll <- function(zT, x, T, start) {
+  sig0 <- start[1]; xi0 <- start[2]
+  starts <- list(c(sig0, xi0),
+                 c(sig0 * 0.5, xi0),
+                 c(sig0 * 2,   xi0),
+                 c(sig0, 0.01),
+                 c(sig0, 0.3),
+                 c(sig0, -0.1),
+                 c(sd(x),  0.1))
+  best <- Inf
+  for (s0 in starts) {
+    o <- tryCatch(
+      optim(s0, function(p) gev_nll_z(c(zT, p[1], p[2]), x, T),
+            method = "Nelder-Mead",
+            control = list(maxit = 3000, reltol = 1e-12)),
+      error = function(e) NULL)
+    if (!is.null(o) && is.finite(o$value) && o$value < best) best <- o$value
+  }
+  -best
+}
+
+# 95% profile likelihood CI for the return level of period T
+gev_rl_profile <- function(fit, T, level = 0.95) {
+  x   <- fit$data
+  mu  <- fit$mle[1]; sigma <- fit$mle[2]; xi <- fit$mle[3]
+  y   <- -log(1 - 1 / T)
+  z   <- mu - sigma / xi * (1 - y^(-xi))
+  ll_max <- -gev_nll_z(c(z, sigma, xi), x, T)
+  cut <- ll_max - qchisq(level, 1) / 2
+  st  <- c(sigma, xi)
+  f   <- function(zz) prof_ll(zz, x, T, st) - cut
+  
+  # --- upper bound: geometric grid above z, first crossing below the cut ---
+  grid_up <- z * c(1.02, 1.05, 1.1, 1.2, 1.35, 1.5, 1.75, 2, 2.5, 3, 4, 5, 7,
+                   10, 15, 20, 30, 50, 100, 200, 500)
+  ci_up <- NA_real_
+  prev <- z
+  for (g in grid_up) {
+    if (f(g) < 0) {
+      ci_up <- uniroot(f, c(prev, g), tol = 1e-4)$root
+      break
+    }
+    prev <- g
+  }
+  
+  # --- lower bound: grid between z and a small positive value ---
+  grid_lo <- z * c(0.98, 0.95, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1)
+  grid_lo <- pmax(grid_lo, 1e-3)
+  ci_low <- NA_real_
+  prev <- z
+  for (g in grid_lo) {
+    if (f(g) < 0) {
+      ci_low <- uniroot(f, c(g, prev), tol = 1e-4)$root
+      break
+    }
+    prev <- g
+  }
+  if (is.na(ci_low)) ci_low <- min(grid_lo)
+  
+  c(ci_low = ci_low, ci_up = ci_up)
+}
+
+# ---- delta method on the log scale (CI always positive) ----
 gev_rl <- function(fit, T) {
-  mu <- fit $ mle[1]; sigma <- fit $ mle[2]; xi <- fit $ mle[3]
+  mu <- fit$mle[1]; sigma <- fit$mle[2]; xi <- fit$mle[3]
   y <- -log(1 - 1 / T)
   z <- mu - sigma / xi * (1 - y^(-xi))
   grad <- c(1,
             -(1 - y^(-xi)) / xi,
             sigma * (1 - y^(-xi)) / xi^2 - sigma / xi * y^(-xi) * log(y))
-  se <- sqrt(as.numeric(t(grad) %*% fit $ cov %*% grad))
-  c(z = z, se = se)
+  se <- sqrt(as.numeric(t(grad) %*% fit$cov %*% grad))
+  c(z = z, se = se, se_log = se / z)
 }
 
 rl_gev <- do.call(rbind, lapply(stations, function(s) {
   do.call(rbind, lapply(return_periods, function(T) {
-    r <- gev_rl(gev_fits[[s]], T)
+    r  <- gev_rl(gev_fits[[s]], T)
+    pr <- gev_rl_profile(gev_fits[[s]], T)
     data.frame(station = s, T = T,
-               return_level = r["z"], se = r["se"],
-               ci_low = r["z"] - 1.96 * r["se"],
-               ci_up  = r["z"] + 1.96 * r["se"])
+               return_level = unname(r["z"]),
+               delta_low = unname(r["z"] * exp(-1.96 * r["se_log"])),
+               delta_up  = unname(r["z"] * exp( 1.96 * r["se_log"])),
+               prof_low  = unname(pr["ci_low"]),
+               prof_up   = unname(pr["ci_up"]))
   }))
 }))
 rownames(rl_gev) <- NULL
-knitr::kable(rl_gev, digits = 1,
-             caption = "GEV return levels (mm) with 95% delta-method CI")
 
+# ---- enforce coherence: bounds non-decreasing in T, and around the estimate ----
+for (s in unique(rl_gev$station)) {
+  i <- which(rl_gev$station == s)
+  i <- i[order(rl_gev$T[i])]
+  rl_gev$prof_low[i] <- pmin(cummax(rl_gev$prof_low[i]), rl_gev$return_level[i])
+  up <- rl_gev$prof_up[i]
+  up[is.na(up)] <- Inf
+  up <- pmax(cummax(up), rl_gev$return_level[i])
+  up[is.infinite(up)] <- NA_real_
+  rl_gev$prof_up[i] <- up
+}
+
+knitr::kable(rl_gev, digits = 1,
+             col.names = c("Station", "T", "Return level (mm)",
+                           "Delta (log) low", "Delta (log) up",
+                           "Profile low", "Profile up"),
+             caption = "GEV return levels (mm) with 95% confidence intervals")
 ```
 
 ```{r}
 #| label: gev-rl-context
-# Observed maximum and, when xi < 0, the finite upper end point of the GEV
 ctx <- do.call(rbind, lapply(stations, function(s) {
-  f <- gev_fits[[s]]
-  mu <- f $ mle[1]; sigma <- f $ mle[2]; xi <- f $ mle[3]
-  data.frame(station = s,
-             obs_max = max(f $ data),
-             xi = xi,
+  f  <- gev_fits[[s]]
+  mu <- f$mle[1]; sigma <- f$mle[2]; xi <- f$mle[3]
+  data.frame(station     = s,
+             obs_max     = max(f$data),
+             xi          = xi,
              upper_bound = ifelse(xi < 0, mu - sigma / xi, Inf),
-             RL_100 = gev_rl(f, 100)["z"],
-             RL_1000 = gev_rl(f, 1000)["z"])
+             RL_100      = rl_gev$return_level[rl_gev$station == s & rl_gev$T == 100],
+             RL_1000     = rl_gev$return_level[rl_gev$station == s & rl_gev$T == 1000])
 }))
 rownames(ctx) <- NULL
 knitr::kable(ctx, digits = 2,
@@ -292,12 +427,31 @@ knitr::kable(ctx, digits = 2,
 
 ```{r}
 #| label: gev-rl-plot
+#| fig-width: 9
+#| fig-height: 6
 ggplot(rl_gev, aes(T, return_level)) +
-  geom_ribbon(aes(ymin = ci_low, ymax = ci_up), alpha = 0.2) +
+  geom_ribbon(aes(ymin = prof_low, ymax = prof_up), alpha = 0.2) +
   geom_line() + geom_point() +
+  geom_hline(data = ctx, aes(yintercept = obs_max), linetype = "dashed") +
   scale_x_log10(breaks = return_periods) +
+  scale_y_log10() +
   facet_wrap(~ station, scales = "free_y") +
-  labs(title = "GEV return levels with 95% CI",
+  labs(title = "GEV return levels with 95% profile-likelihood CI",
        x = "Return period T (years, log scale)",
-       y = "Return level (mm)")
+       y = "Return level (mm, log scale)",
+       caption = "Dashed line: observed maximum")
 ```
+
+The 100-year return levels are plausible at S4219, S4220 and S4238, where they exceed the observed maximum by 26 to 38%. At S4237, the 100-year level (822 mm) is about 4.6 times the observed maximum (180 mm), and the 1000-year level (4164 mm) is more than 23 times it. The upper bound is Inf everywhere because ξ \> 0: the GEV does not impose a ceiling on rainfall.
+
+S4219: z₁₀₀ = 335 mm, profile-likelihood CI from 218 to 1683 mm. The upper bound is more than 5 times the central value.
+
+S4220: z₁₀₀ = 233 mm, profile CI from 161 to 1097 mm. This is the most stable station, with the lowest shape parameter (ξ = 0.08).
+
+S4237: z₁₀₀ = 822 mm, profile CI from 193 to 30,621 mm. Uncertainty is extreme; the upper bound at 1000 years reaches about 1.4 million mm. The result has no practical value.
+
+S4238: z₁₀₀ = 388 mm, profile CI from 253 to 1473 mm.
+
+The delta intervals (log scale) are symmetric on the log scale, but their lower bounds are high and their upper bounds strongly understate the real uncertainty. The profile-likelihood intervals, which are more reliable for an asymmetric distribution with little data, are much wider, especially at S4237. For this reason, the profile intervals are the ones to retain.
+
+The curves are nearly straight on log-log axes, as expected for a heavy-tailed distribution. The grey bands widen with T: the further we extrapolate, the less precise the estimate. The dashed line (observed maximum) lies below the central curve everywhere, but the lower profile bound falls below it at S4219 and S4238 for short return periods, showing that the uncertainty also covers values close to what was observed. At S4237 the band is so wide that it cannot be read as useful information.
