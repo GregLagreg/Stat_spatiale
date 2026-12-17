@@ -455,3 +455,226 @@ S4238: z₁₀₀ = 388 mm, profile CI from 253 to 1473 mm.
 The delta intervals (log scale) are symmetric on the log scale, but their lower bounds are high and their upper bounds strongly understate the real uncertainty. The profile-likelihood intervals, which are more reliable for an asymmetric distribution with little data, are much wider, especially at S4237. For this reason, the profile intervals are the ones to retain.
 
 The curves are nearly straight on log-log axes, as expected for a heavy-tailed distribution. The grey bands widen with T: the further we extrapolate, the less precise the estimate. The dashed line (observed maximum) lies below the central curve everywhere, but the lower profile bound falls below it at S4219 and S4238 for short return periods, showing that the uncertainty also covers values close to what was observed. At S4237 the band is so wide that it cannot be read as useful information.
+
+### Question 4 : Estimating the GPD model
+
+```{r}
+#| label: gpd-threshold-diag
+#| fig-height: 8
+# Threshold selection: Mean Residual Life plot + parameter stability plots
+old_par <- par(no.readonly = TRUE)
+
+for (s in stations) {
+  x <- na.omit(dati_long $ rain[dati_long $ station == s])
+  u_lo <- quantile(x, 0.90)
+  u_hi <- quantile(x, 0.995)
+  
+  # 1) Mean residual life plot
+  par(mfrow = c(1, 1), oma = c(0, 0, 0, 0))
+  mrl.plot(x, umin = u_lo, umax = u_hi)
+  title(main = paste("Mean residual life plot - station", s))
+  
+  # 2) Parameter stability plots (2 panels drawn by gpd.fitrange)
+  par(oma = c(0, 0, 2.5, 0))          # top outer margin for the title
+  gpd.fitrange(x, umin = u_lo, umax = u_hi, nint = 20)
+  mtext(paste("Parameter stability plots - station", s),
+        side = 3, outer = TRUE, line = 0.8, font = 2, cex = 1.2)
+}
+
+par(old_par)
+```
+
+```{r}
+
+#| label: gpd-decluster
+# Thresholds: PROVISIONAL (95% quantile), replace with values read on the plots
+u_set <- sapply(stations, function(s)
+  unname(quantile(dati_long $ rain[dati_long $ station == s], 0.95, na.rm = TRUE)))
+names(u_set) <- stations
+# e.g. u_set <- c(S4219 = 40, S4220 = 35, S4237 = 30, S4238 = 45)
+
+# Runs declustering: a cluster ends after more than r consecutive days below u
+decluster_runs <- function(x, u, r = 2) {
+  idx <- which(!is.na(x) & x > u)
+  if (length(idx) == 0) return(numeric(0))
+  cl <- cumsum(c(1, diff(idx) > r))
+  as.numeric(tapply(x[idx], cl, max))
+}
+
+r_run <- 2
+peaks <- lapply(stations, function(s) {
+  x <- dati_long $ rain[dati_long $ station == s]   # data ordered by date
+  decluster_runs(x, u_set[[s]], r = r_run)
+})
+names(peaks) <- stations
+
+decl_tab <- do.call(rbind, lapply(stations, function(s) {
+  x <- dati_long $ rain[dati_long $ station == s]
+  data.frame(station = s,
+             u = unname(u_set[s]),
+             n_exc = sum(x > u_set[[s]], na.rm = TRUE),
+             n_clusters = length(peaks[[s]]),
+             n_days = sum(!is.na(x)),
+             row.names = NULL)
+}))
+decl_tab $ lambda <- decl_tab $ n_clusters / decl_tab$n_days   # cluster rate per day
+knitr::kable(decl_tab, digits = 4, row.names = FALSE,
+             caption = "Thresholds, exceedances and clusters")
+
+```
+
+```{r}
+#| label: gpd-fit-all
+gpd_fits <- lapply(stations, function(s)
+  gpd.fit(as.numeric(peaks[[s]]), threshold = u_set[s], show = FALSE))
+names(gpd_fits) <- stations
+
+gpd_tab <- do.call(rbind, lapply(stations, function(s) {
+  f <- gpd_fits[[s]]
+  data.frame(station = s, u = u_set[s], n_peaks = f $ nexc,
+             sigma = f $ mle[1], se_sigma = f $ se[1],
+             xi = f $ mle[2], se_xi = f $ se[2],
+             xi_low = f $ mle[2] - 1.96 * f $ se[2],
+             xi_up  = f $ mle[2] + 1.96 * f $ se[2],
+             nllh = f $ nllh)
+}))
+knitr::kable(gpd_tab, digits = 3, row.names = FALSE,
+             caption = "GPD fits on declustered peaks (Wald 95% CI for xi)")
+
+# Exponential (xi = 0) vs GPD: likelihood ratio test
+nll_exp <- function(s) {
+  y <- as.numeric(peaks[[s]]) - u_set[s]
+  length(y) * log(mean(y)) + length(y)          # MLE sigma = mean(y)
+}
+lrt_gpd <- do.call(rbind, lapply(stations, function(s) {
+  dev <- 2 * (nll_exp(s) - gpd_fits[[s]]$nllh)
+  data.frame(station = s, deviance = dev,
+             p_value = pchisq(dev, df = 1, lower.tail = FALSE))
+}))
+knitr::kable(lrt_gpd, digits = 3, row.names = FALSE,
+             caption = "LRT: exponential (xi = 0) vs GPD")
+
+```
+
+```{r}
+
+#| label: gpd-diag
+#| fig-height: 7
+for (s in stations) {
+  gpd.diag(gpd_fits[[s]])
+  mtext(s, outer = TRUE, line = -1.5, font = 2)
+}
+```
+
+### Question 5 :Simulating the GPD model
+
+```{r}
+
+#| label: gpd-rl
+return_periods <- c(100, 200, 500, 1000)
+npy <- 365.25
+
+# Return level: z_T = u + sigma/xi * ((lambda * npy * T)^xi - 1)
+gpd_z <- function(sigma, xi, u, m) {
+  if (abs(xi) < 1e-6) u + sigma * log(m) else u + sigma / xi * (m^xi - 1)
+}
+# GPD negative log-likelihood on excesses y
+gpd_nll <- function(sigma, xi, y) {
+  if (sigma <= 0) return(1e10)
+  t <- 1 + xi * y / sigma
+  if (any(t <= 0)) return(1e10)
+  if (abs(xi) < 1e-6) return(length(y) * log(sigma) + sum(y) / sigma)
+  length(y) * log(sigma) + (1 + 1 / xi) * sum(log(t))
+}
+# Profile nll for z: sigma written as a function of (z, xi), optimise over xi
+prof_nll <- function(z, y, u, m) {
+  f <- function(xi) {
+    sig <- if (abs(xi) < 1e-6) (z - u) / log(m) else (z - u) * xi / (m^xi - 1)
+    gpd_nll(sig, xi, y)
+  }
+  optimize(f, c(-1, 2)) $ objective
+}
+
+rl_gpd <- do.call(rbind, lapply(stations, function(s) {
+  f   <- gpd_fits[[s]]; u <- u_set[s]
+  y   <- as.numeric(peaks[[s]]) - u
+  lam <- decl_tab $ lambda[decl_tab $ station == s]
+  nd  <- decl_tab $ n_days[decl_tab $ station == s]
+  sig <- f $ mle[1]; xi <- f $ mle[2]
+  # covariance of (lambda, sigma, xi): lambda independent, binomial variance
+  V <- matrix(0, 3, 3)
+  V[1, 1] <- lam * (1 - lam) / nd
+  V[2:3, 2:3] <- f $ cov
+  crit <- qchisq(0.95, 1)
+  
+  do.call(rbind, lapply(return_periods, function(T) {
+    m <- lam * npy * T
+    z <- gpd_z(sig, xi, u, m)
+    # delta method: numerical gradient w.r.t. (lambda, sigma, xi)
+    h <- 1e-6
+    g <- c((gpd_z(sig, xi, u, (lam + h) * npy * T) - z) / h,
+           (gpd_z(sig + h, xi, u, m) - z) / h,
+           (gpd_z(sig, xi + h, u, m) - z) / h)
+    se <- sqrt(as.numeric(t(g) %*% V %*% g))
+    se_log <- se / z
+    # profile likelihood CI (lambda fixed)
+    dev <- function(zz) 2 * (prof_nll(zz, y, u, m) - f $ nllh) - crit
+    lo <- tryCatch(uniroot(dev, c(u + 1e-3, z)) $ root, error = function(e) NA)
+    up_lim <- z * 2
+    while (dev(up_lim) < 0 && up_lim < z * 1e4) up_lim <- up_lim * 2
+    up <- tryCatch(uniroot(dev, c(z, up_lim))$root, error = function(e) NA)
+    data.frame(station = s, T = T, rl = z, se = se,
+               delta_low = exp(log(z) - 1.96 * se_log),
+               delta_up  = exp(log(z) + 1.96 * se_log),
+               prof_low = lo, prof_up = up)
+  }))
+}))
+
+knitr::kable(rl_gpd[, c("station", "T", "rl", "delta_low", "delta_up",
+                        "prof_low", "prof_up")],
+             digits = 1, row.names = FALSE,
+             col.names = c("Station", "T", "Return level (mm)",
+                           "Delta (log) low", "Delta (log) up",
+                           "Profile low", "Profile up"),
+             caption = "GPD return levels (mm) with 95% confidence intervals")
+
+```
+
+```{r}
+
+#| label: gpd-rl-context
+gpd_context <- do.call(rbind, lapply(stations, function(s) {
+  f <- gpd_fits[[s]]
+  xi <- f $ mle[2]
+  data.frame(station = s,
+             obs_max = max(dati_long $ rain[dati_long $ station == s], na.rm = TRUE),
+             xi = round(xi, 2),
+             upper_bound = if (xi < 0) u_set[s] - f $ mle[1] / xi else Inf,
+             RL_100  = rl_gpd $ rl[rl_gpd $ station == s & rl_gpd $ T == 100],
+             RL_1000 = rl_gpd $ rl[rl_gpd $ station == s & rl_gpd $ T == 1000])
+}))
+knitr::kable(gpd_context, digits = 2, row.names = FALSE,
+             caption = "GPD return levels compared with observed maximum and upper bound")
+
+```
+
+```{r}
+
+#| label: gpd-rl-plot
+#| fig-height: 6
+library(ggplot2)
+obs_max_df <- gpd_context[, c("station", "obs_max")]
+ggplot(rl_gpd, aes(x = T, y = rl)) +
+  geom_ribbon(aes(ymin = prof_low, ymax = prof_up), fill = "grey70", alpha = 0.6) +
+  geom_line() + geom_point() +
+  geom_hline(data = obs_max_df, aes(yintercept = obs_max), linetype = "dashed") +
+  scale_x_log10(breaks = return_periods) + scale_y_log10() +
+  facet_wrap(~ station, scales = "free_y") +
+  labs(title = "GPD return levels with 95% profile-likelihood CI",
+       x = "Return period T (years, log scale)",
+       y = "Return level (mm, log scale)",
+       caption = "Dashed line: observed maximum")
+
+```
+
+### Question 6 : Comparison GEV versus GPD
